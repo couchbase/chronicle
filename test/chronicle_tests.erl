@@ -19,7 +19,8 @@
 -include("chronicle.hrl").
 
 -export([debug_log/4, ttl_test_expire_updates/2,
-         ttl_retry_test_expire_updates/2]).
+         ttl_retry_test_expire_updates/2,
+         ttl_takeover_touch_test_expire_updates/2]).
 
 debug_log(Level, Fmt, Args, _Info) ->
     Time = format_time(os:timestamp()),
@@ -500,26 +501,69 @@ ttl_test__(Nodes) ->
                                               #{ttl => 500}, #{}),
                    ok = wait_for_keys_gone([handled], 10000),
                    {ok, {true, _}} = chronicle_kv:get(kv, {expired, handled}),
-                   {ok, _} = chronicle_kv:set(kv, takeover, 1, any,
-                                              #{ttl => 3000}, #{}),
                    ok
            end),
 
+    %% A touch from a follower is run on the leader, and keeps a key alive
+    %% without a write
     [Other | _] = Nodes -- [Leader],
+    ok = rpc_node(
+           Other,
+           fun () ->
+                   {ok, {HistoryId, Seqno} = Rev} =
+                       chronicle_kv:set(kv, touched, 1, any,
+                                        #{ttl => 1000}, #{}),
+                   {ok, _} = chronicle_kv:set(kv, untouched, 1),
+                   ok = touch_for(touched, 3000),
+                   {ok, {1, Rev}} =
+                       chronicle_kv:get(kv, touched,
+                                        #{read_consistency => quorum}),
+
+                   {ok, #{touched := {error, {conflict, Rev}},
+                          untouched := {error, no_ttl},
+                          missing := {error, not_found}}} =
+                       chronicle_kv:touch(
+                         kv, [{touched, {HistoryId, Seqno + 1}},
+                              {untouched, any},
+                              {missing, any}]),
+
+                   ok = wait_for_keys_gone([touched], 10000),
+                   {ok, #{touched := {error, not_found}}} =
+                       chronicle_kv:touch(kv, [{touched, Rev}]),
+                   ok
+           end),
+
     ok = rpc_node(Other,
                   fun () ->
+                          {ok, _} = chronicle_kv:set(kv, takeover, 1, any,
+                                                     #{ttl => 3000}, #{}),
                           ok = chronicle:remove_peer(Leader),
                           {ok, {1, _}} =
                               chronicle_kv:get(kv, takeover,
                                                #{read_consistency => quorum}),
                           ok = wait_for_keys_gone([takeover], 20000),
                           {ok, {2, _}} = chronicle_kv:get(kv, extended),
+
+                          %% The new leader takes touches
+                          {ok, _} = chronicle_kv:set(kv, retouched, 1, any,
+                                                     #{ttl => 1000}, #{}),
+                          ok = touch_for(retouched, 2000),
+                          {ok, {1, _}} =
+                              chronicle_kv:get(kv, retouched,
+                                               #{read_consistency => quorum}),
                           ok
                   end).
 
 ttl_test_expire_updates(Keys, Txn) ->
     Updates = chronicle_kv:expire_updates(Keys, Txn),
     Updates ++ [{set, {expired, Key}, true} || {expire, Key} <- Updates].
+
+touch_for(Key, Duration) when Duration > 0 ->
+    {ok, #{Key := ok}} = chronicle_kv:touch(kv, [{Key, any}]),
+    timer:sleep(250),
+    touch_for(Key, Duration - 250);
+touch_for(_Key, _Duration) ->
+    ok.
 
 wait_for_keys_gone(Keys, Timeout) when Timeout > 0 ->
     Gone = lists:all(
@@ -597,6 +641,108 @@ ttl_retry_test__() ->
 ttl_retry_test_expire_updates(_Keys, _Txn) ->
     ttl_retry_test ! expire_attempt,
     error(expire_failed).
+
+ttl_takeover_touch_test_() ->
+    Nodes = [a, b, c],
+    {setup,
+     fun () -> setup_vnet(Nodes) end,
+     fun (Sups) ->
+             %% The handler is in the app env, so outlives the vnet
+             ok = rpc_nodes(Nodes,
+                            fun () ->
+                                    chronicle_env:set_env(kv_expire_handlers,
+                                                          #{})
+                            end),
+             teardown_vnet(Sups)
+     end,
+     {timeout, 60, fun () -> ttl_takeover_touch_test__(Nodes) end}}.
+
+%% An expiry that a leader submits after losing its quorum must not delete a
+%% key that the next leader has since touched
+ttl_takeover_touch_test__(Nodes) ->
+    %% Expire handlers are configured as {Mod, Fun}, so the handler finds this
+    %% process by name to report the old leader's expiry
+    true = register(ttl_takeover_touch_test, self()),
+    ok = rpc_node(a,
+                  fun () ->
+                          chronicle:provision([{kv, chronicle_kv, []}])
+                  end),
+    add_voters(a, Nodes -- [a]),
+    {ok, Leader} =
+        rpc_node(a,
+                 fun () ->
+                         {L, _} = chronicle_leader:wait_for_leader(),
+                         {ok, L}
+                 end),
+    [Other | _] = Others = Nodes -- [Leader],
+
+    ok = rpc_node(Leader,
+                  fun () ->
+                          chronicle_env:set_env(
+                            kv_expire_handlers,
+                            #{kv => {?MODULE,
+                                     ttl_takeover_touch_test_expire_updates}}),
+                          {ok, _} = chronicle_kv:set(kv, lease, 1, any,
+                                                     #{ttl => 3000}, #{}),
+                          ok
+                  end),
+
+    %% The isolated leader keeps leadership until its no_quorum_timeout, so
+    %% expires the key whilst the others elect a new leader
+    lists:foreach(
+      fun (Node) ->
+              ok = vnet:disconnect(Leader, Node)
+      end, Others),
+    ok = rpc_node(Other,
+                  fun () ->
+                          ok = wait_for_other_leader(Leader, 10000),
+                          {ok, #{lease := ok}} =
+                              chronicle_kv:touch(kv, [{lease, any}]),
+                          ok
+                  end),
+    receive
+        expire_attempt ->
+            ok
+    after 10000 ->
+            error(no_expire_attempt)
+    end,
+
+    %% The old leader becomes a follower once reconnected
+    lists:foreach(
+      fun (Node) ->
+              ok = vnet:connect(Leader, Node)
+      end, Others),
+    {Results, Final} =
+        rpc_node(Other,
+                 fun () ->
+                         Rs = touch_results(lease, 4000, []),
+                         {Rs, chronicle_kv:get(kv, lease,
+                                               #{read_consistency => quorum})}
+                 end),
+    ?assertEqual([], [R || R <- Results, R =/= ok]),
+    ?assertMatch({ok, {1, _}}, Final).
+
+ttl_takeover_touch_test_expire_updates(Keys, Txn) ->
+    ttl_takeover_touch_test ! expire_attempt,
+    chronicle_kv:expire_updates(Keys, Txn).
+
+wait_for_other_leader(OldLeader, Timeout) when Timeout > 0 ->
+    case chronicle_leader:get_leader() of
+        {Leader, _} when Leader =/= OldLeader ->
+            ok;
+        _ ->
+            timer:sleep(50),
+            wait_for_other_leader(OldLeader, Timeout - 50)
+    end;
+wait_for_other_leader(_OldLeader, _Timeout) ->
+    timeout.
+
+touch_results(Key, Duration, Acc) when Duration > 0 ->
+    {ok, #{Key := Result}} = chronicle_kv:touch(kv, [{Key, any}]),
+    timer:sleep(250),
+    touch_results(Key, Duration - 250, [Result | Acc]);
+touch_results(_Key, _Duration, Acc) ->
+    lists:reverse(Acc).
 
 failover_recovery_test_() ->
     Nodes = [a, b, c],
