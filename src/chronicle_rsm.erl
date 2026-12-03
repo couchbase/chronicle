@@ -20,7 +20,8 @@
 -include("chronicle.hrl").
 
 -export([start_link/4]).
--export([command/2, command/3, query/2, query/3,
+-export([command/2, command/3, command/4,
+         query/2, query/3,
          get_local_revision/1, sync_revision/3, sync/2,
          note_leader_status/2]).
 
@@ -69,6 +70,7 @@
                       replies :: #{chronicle:serial() => any()} }).
 
 -type peer_states() :: #{chronicle:peer_id() => #peer_state{}}.
+-type command_options() :: #{term => chronicle:leader_term()}.
 
 -record(snapshot, { applied_history_id :: chronicle:history_id(),
                     applied_seqno :: chronicle:seqno(),
@@ -80,7 +82,8 @@
                    tref,
                    deadline,
                    reply_to,
-                   request
+                   request,
+                   term_bound = false
                  }).
 
 -record(data, { name :: atom(),
@@ -128,7 +131,15 @@ command(Name, Command) ->
     command(Name, Command, 5000).
 
 command(Name, Command, Timeout) ->
-    leader_request(Name, {command, pack_command(Command)}, Timeout).
+    command(Name, Command, Timeout, #{}).
+
+%% A command given a term is only accepted while this node is leader in that
+%% term and never forwarded, so it fails with leader_changed once the term
+%% has ended
+-spec command(atom(), term(), timeout() | {deadline, integer()},
+              command_options()) -> term().
+command(Name, Command, Timeout, Opts) ->
+    leader_request(Name, {command, pack_command(Command), Opts}, Timeout).
 
 query(Name, Query) ->
     query(Name, Query, 5000).
@@ -245,8 +256,8 @@ format_mod_state(Mod, ModState) ->
 sanitize_event({call, _} = Type,
                {leader_request, Request, Deadline} = LeaderRequest) ->
     case Request of
-        {command, _} ->
-            {Type, {leader_request, {command, '...'}, Deadline}};
+        {command, _, Opts} ->
+            {Type, {leader_request, {command, '...', Opts}, Deadline}};
         _ ->
             {Type, LeaderRequest}
     end;
@@ -439,7 +450,15 @@ cancel_request_timer(#request{ref = Ref, tref = TRef}) ->
     end.
 
 add_leader_request(Request, Deadline, From, Data) ->
-    add_request(Request, Deadline, {from, From}, #data.leader_requests, Data).
+    add_leader_request(Request, Deadline, From, false, Data).
+
+add_leader_request(RawRequest, Deadline, From, TermBound, Data) ->
+    {Request0, NewData} = add_request(RawRequest, Deadline, {from, From},
+                                      #data.leader_requests, Data),
+    Request = Request0#request{term_bound = TermBound},
+    Requests = NewData#data.leader_requests,
+    {Request,
+     NewData#data{leader_requests = Requests#{Request#request.ref => Request}}}.
 
 get_requests_to_forward(#data{leader_requests = LeaderRequests,
                               min_serial_in_use = MinSerial,
@@ -546,14 +565,26 @@ take_local_request(Ref, Data) ->
 
 handle_leader_request_call(RawRequest, Deadline, From, State, Data) ->
     case RawRequest of
-        {command, _} ->
-            handle_leader_request_command(RawRequest,
-                                          Deadline, From, State, Data);
+        {command, Command, Opts} ->
+            case maps:find(term, Opts) of
+                error ->
+                    handle_leader_request_command(Command, false,
+                                                  Deadline, From, State, Data);
+                {ok, Term} ->
+                    case State of
+                        #leader{term = Term} ->
+                            handle_leader_request_command(
+                              Command, true, Deadline, From, State, Data);
+                        _ ->
+                            {keep_state_and_data,
+                             [{reply, From, {error, leader_changed}}]}
+                    end
+            end;
         _ ->
             handle_leader_request_other(RawRequest, Deadline, From, State, Data)
     end.
 
-handle_leader_request_command({command, Command}, Deadline, From, State,
+handle_leader_request_command(Command, TermBound, Deadline, From, State,
                               #data{peer_id = PeerId,
                                     incarnation = Incarnation,
                                     serial = Serial,
@@ -562,7 +593,8 @@ handle_leader_request_command({command, Command}, Deadline, From, State,
                                     serials_in_use = Serials} = Data) ->
     SeenSerial = MinSerialInUse - 1,
     RawRequest = {command, PeerId, Incarnation, Serial, SeenSerial, Command},
-    {Request, NewData0} = add_leader_request(RawRequest, Deadline, From, Data),
+    {Request, NewData0} = add_leader_request(RawRequest, Deadline, From,
+                                             TermBound, Data),
 
     NewSerials = gb_trees:insert(Serial, Request#request.ref, Serials),
     NewSerial = Serial + 1,
@@ -1335,11 +1367,12 @@ pending_command_reply(Id, Reply, {Data, Effects} = Acc) ->
     end.
 
 handle_leader_status(Status, State, Data) ->
-    NewData = cleanup_after_leader(State, Data),
+    NewData = fail_term_bound_requests(State,
+                                       cleanup_after_leader(State, Data)),
 
     case Status of
         {leader, HistoryId, Term} ->
-            handle_became_leader(HistoryId, Term, State, Data);
+            handle_became_leader(HistoryId, Term, State, NewData);
         {follower, Leader, HistoryId, Term} ->
             NewState = #follower{leader = Leader,
                                  history_id = HistoryId,
@@ -1353,7 +1386,8 @@ handle_became_leader(HistoryId, Term, State, Data) ->
     true = is_record(State, no_leader) orelse is_record(State, follower),
 
     NewState = #leader{history_id = HistoryId, term = Term},
-    NewData = call_state_enter(leader, Data#data{leader_status = active}),
+    NewData = call_state_enter({leader, Term},
+                               Data#data{leader_status = active}),
     maybe_forward_pending_leader_requests(schedule_maybe_send_noop(),
                                           NewState, NewData).
 
@@ -1377,6 +1411,25 @@ spawn_leader_sender(State, Data) ->
                end),
 
     Data#data{leader_sender = Sender}.
+
+%% Fail term commands the way a timeout does, so they are never
+%% forwarded to the next leader
+fail_term_bound_requests(#leader{},
+                         #data{leader_requests = Requests} = Data) ->
+    maps:fold(
+      fun (Ref, #request{term_bound = true}, AccData) ->
+              {Request, NewAccData0} = take_leader_request(Ref, AccData),
+              cancel_request_timer(Request),
+              {NewAccData, []} =
+                  maybe_update_serials(Request, #no_leader{}, NewAccData0),
+              {from, From} = Request#request.reply_to,
+              gen_statem:reply(From, {error, leader_changed}),
+              NewAccData;
+          (_Ref, _Request, AccData) ->
+              AccData
+      end, Data, Requests);
+fail_term_bound_requests(_State, Data) ->
+    Data.
 
 cleanup_after_leader(State, Data) ->
     case State of

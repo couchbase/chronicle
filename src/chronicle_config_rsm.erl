@@ -111,7 +111,7 @@ init(?NAME, []) ->
 post_init(_, _, Data) ->
     {ok, Data}.
 
-state_enter(leader, _Revision, State, Data) ->
+state_enter({leader, _Term}, _Revision, State, Data) ->
     NewData = Data#data{is_leader = true},
     maybe_submit_current_request(State, NewData),
     {ok, NewData};
